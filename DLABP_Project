@@ -1,0 +1,192 @@
+clear; clc; close all;
+
+%% -------------------- PATHS AND PARAMETERS --------------------
+dataRoot = './';
+trainFolder = fullfile(dataRoot, 'Proposed_train');
+testFolder  = fullfile(dataRoot, 'Proposed_test');
+
+imgSize = [128 128];
+numBlocks = 8;
+numBins   = 256;
+
+%% -------------------- LOAD CLASS NAMES --------------------
+trainClasses = dir(trainFolder);
+trainClasses = trainClasses([trainClasses.isdir] & ~ismember({trainClasses.name},{'.','..'}));
+
+testClasses = dir(testFolder);
+testClasses = testClasses([testClasses.isdir] & ~ismember({testClasses.name},{'.','..'}));
+
+classes = unique([{trainClasses.name}, {testClasses.name}]);
+numCls = numel(classes);
+
+%% -------------------- READ TRAIN IMAGES --------------------
+trainPaths = {}; trainLabels = [];
+for c = 1:numCls
+    folder = fullfile(trainFolder, classes{c});
+    if ~isfolder(folder), continue; end
+    files = dir(fullfile(folder,'*.jpg'));
+    for k = 1:numel(files)
+        trainPaths{end+1,1} = fullfile(folder, files(k).name);
+        trainLabels(end+1,1) = c;
+    end
+end
+
+%% -------------------- READ TEST IMAGES --------------------
+testPaths = {}; testLabels = [];
+for c = 1:numCls
+    folder = fullfile(testFolder, classes{c});
+    if ~isfolder(folder), continue; end
+    files = dir(fullfile(folder,'*.jpg'));
+    for k = 1:numel(files)
+        testPaths{end+1,1} = fullfile(folder, files(k).name);
+        testLabels(end+1,1) = c;
+    end
+end
+
+fprintf('Train: %d | Test: %d\n', numel(trainPaths), numel(testPaths));
+
+%% -------------------- FEATURE EXTRACTION (TRAIN) --------------------
+disp('Extracting TRAIN features...');
+Htrain = zeros(numel(trainPaths), numBlocks*numBlocks*numBins);
+for i = 1:numel(trainPaths)
+    I = readAndPreprocess(trainPaths{i}, imgSize);
+    dlabp = computeDLABP(I);
+    Htrain(i,:) = blockHist(dlabp, numBlocks, numBins);
+end
+
+%% -------------------- FEATURE EXTRACTION (TEST) --------------------
+disp('Extracting TEST features...');
+Htest = zeros(numel(testPaths), numBlocks*numBlocks*numBins);
+for i = 1:numel(testPaths)
+    I = readAndPreprocess(testPaths{i}, imgSize);
+    dlabp = computeDLABP(I);
+    Htest(i,:) = blockHist(dlabp, numBlocks, numBins);
+end
+
+%% -------------------- TRAIN SVM --------------------
+disp('Training SVM...');
+D = pdist2(Htrain, Htrain, @(X,Y) sum(((X-Y).^2)./(X+Y+eps),2));
+sigma = mean(D(:));
+
+t = templateSVM('KernelFunction','rbf','KernelScale',sigma,'Standardize',true);
+Mdl = fitcecoc(Htrain, trainLabels, 'Learners', t, 'Coding', 'onevsall');
+
+%% -------------------- TESTING & PRINT RESULTS --------------------
+disp('Testing images...');
+correctNN = 0;    % Nearest-neighbor correct
+correctSVM = 0;   % SVM correct
+
+for i = 1:numel(testPaths)
+    featTest = Htest(i,:);
+    
+    %% --- Nearest-Neighbor (Chi-square) ---
+    Dnn = sum(((Htrain - featTest).^2) ./ (Htrain + featTest + eps), 2);
+    [minDist, idx] = min(Dnn);
+    predNN = trainLabels(idx);
+    
+    %% --- SVM Prediction ---
+    predSVM = predict(Mdl, featTest);
+    
+    %% --- Update correct counts ---
+    if predNN == testLabels(i), correctNN = correctNN + 1; end
+    if predSVM == testLabels(i), correctSVM = correctSVM + 1; end
+    
+    %% --- Print result ---
+    [~, testName, ext] = fileparts(testPaths{i});
+    fprintf('Test: %s%s | True: %s | Pred_NN: %s | Dist=%.4f | Pred_SVM: %s\n', ...
+        testName, ext, classes{testLabels(i)}, classes{predNN}, minDist, classes{predSVM});
+end
+
+%% -------------------- ACCURACY --------------------
+accNN  = correctNN / numel(testPaths) * 100;
+accSVM = correctSVM / numel(testPaths) * 100;
+
+fprintf('\n✅ Nearest-Neighbor Accuracy: %.2f%%\n', accNN);
+fprintf('✅ SVM Accuracy: %.2f%%\n', accSVM);
+
+%% =========================================================
+%% -------------------- FUNCTIONS --------------------------
+%% =========================================================
+function I = readAndPreprocess(path, imgSize)
+    I = imread(path);
+    if size(I,3)==3, I = rgb2gray(I); end
+    I = imresize(I, imgSize);
+    I = double(I);
+end
+
+function h = blockHist(img, nBlocks, nBins)
+    [H,W] = size(img);
+    bh = floor(H/nBlocks); bw = floor(W/nBlocks);
+    h = [];
+    for r = 1:nBlocks
+        for c = 1:nBlocks
+            block = img((r-1)*bh+1:r*bh, (c-1)*bw+1:c*bw);
+            hb = histcounts(block(:), 0:nBins);
+            hb = hb / (sum(hb)+eps);
+            h = [h hb];
+        end
+    end
+    h = h / (norm(h)+eps);
+end
+
+function out = computeDLABP(I)
+    padded = padarray(I, [2 2], 0);
+    [rows, cols] = size(I);
+    out = zeros(rows, cols, 'uint8');
+
+    offsets = [-2 0; -1 -1; -1 1; 0 -2; 0 2; 1 -1; 1 1; 2 0];
+    weights = [1 2 4 8 16 32 64 128];
+
+    for i = 3:rows+2
+        for j = 3:cols+2
+            gc = padded(i,j);
+            g = zeros(1,8);
+
+            for p = 1:8
+                dx = offsets(p,1); dy = offsets(p,2);
+                step = max(abs(dx), abs(dy));
+                ux = dx/step; uy = dy/step;
+
+                vals = zeros(1,3);
+                for r = 0:2
+                    xi = min(max(round(i+dx+r*ux),1), size(padded,1));
+                    yj = min(max(round(j+dy+r*uy),1), size(padded,2));
+                    vals(r+1) = padded(xi, yj);
+                end
+                g(p) = mean(vals);
+            end
+
+            binary = g >= gc;
+            uniform = checkUniform(binary);
+            t = gc; iter=0; maxIter=3;
+
+            while ~uniform && iter < maxIter
+                g = (g + circshift(g,[0 -1]))/2;
+                binary = g >= gc;
+                uniform = checkUniform(binary);
+                t = mean(g); iter = iter+1;
+            end
+
+            ri = rotationInvariant(g >= t);
+            out(i-2,j-2) = sum(ri .* weights);
+        end
+    end
+end
+
+function uniform = checkUniform(pattern)
+    transitions = sum(pattern ~= circshift(pattern,[0 1]));
+    uniform = (transitions <= 2);
+end
+
+function ri = rotationInvariant(binary)
+    rotations = zeros(8,8);
+    for r = 0:7, rotations(r+1,:) = circshift(binary,[0 -r]); end
+
+    dec = zeros(1,8);
+    for i=1:8
+        dec(i) = sum(rotations(i,:) .* 2.^(7:-1:0));
+    end
+
+    [~, idx] = min(dec);
+    ri = rotations(idx,:);
+end
